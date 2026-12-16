@@ -3,7 +3,6 @@ import "dotenv/config";
 import cors from "cors";
 import multer from "multer";
 import Stripe from "stripe";
-import { createRemoteJWKSet, jwtVerify } from "jose";
 import { toNodeHandler } from "better-auth/node";
 import { ObjectId } from "mongodb";
 import { getDb, ensureIndexes, findUserById } from "./db.js";
@@ -572,82 +571,6 @@ app.get("/api/admin/payments", requireAuth, requireRole("admin"), async (req, re
     })
   );
   ok(res, { payments: enriched });
-});
-
-// ---------- Legacy study-group endpoints (preserved, now session-secured) ----------
-const JWKS = createRemoteJWKSet(
-  new URL(`${(process.env.BETTER_AUTH_URL || "http://localhost:8000").replace(/\/$/, "")}/api/auth/jwks`)
-);
-const verifyToken = async (req, res, next) => {
-  const authHeader = req.headers.authorization;
-  const token = authHeader?.split(" ")[1];
-  if (!token) return res.status(401).send({ msg: "Unauthorized!" });
-  try {
-    const { payload } = await jwtVerify(token, JWKS);
-    req.jwtEmail = payload.email;
-    next();
-  } catch {
-    return res.status(401).send({ msg: "Unauthorized!" });
-  }
-};
-
-app.post("/groups", verifyToken, async (req, res) => {
-  const db = await getDb();
-  const { _id, userEmail, ...data } = req.body; // creator identity comes from the token
-  const result = await db.collection("groups").insertOne({ ...data, userEmail: req.jwtEmail });
-  res.send(result);
-});
-app.get("/groups", verifyToken, async (req, res) => {
-  const db = await getDb();
-  res.send(await db.collection("groups").find().sort({ createdAt: -1 }).toArray());
-});
-app.get("/groups/:id", verifyToken, async (req, res) => {
-  try {
-    const db = await getDb();
-    const group = await db.collection("groups").findOne({ _id: new ObjectId(req.params.id) });
-    if (!group) return res.status(404).send({ message: "Group not found" });
-    res.send(group);
-  } catch (err) {
-    res.status(500).send({ message: "Failed to fetch group", error: err.message });
-  }
-});
-app.get("/my-groups/:email", verifyToken, async (req, res) => {
-  if (req.jwtEmail !== req.params.email) return res.status(403).send({ message: "Forbidden" });
-  const db = await getDb();
-  res.send(await db.collection("groups").find({ userEmail: req.params.email }).sort({ createdAt: -1 }).toArray());
-});
-app.put("/groups/:id", verifyToken, async (req, res) => {
-  const db = await getDb();
-  const group = await db.collection("groups").findOne({ _id: new ObjectId(req.params.id) });
-  if (!group) return res.status(404).send({ message: "Group not found" });
-  if (group.userEmail !== req.jwtEmail) return res.status(403).send({ message: "Forbidden" });
-  const { _id, userEmail, ...data } = req.body;
-  res.send(await db.collection("groups").updateOne({ _id: group._id }, { $set: data }));
-});
-app.delete("/groups/:id", verifyToken, async (req, res) => {
-  const db = await getDb();
-  const group = await db.collection("groups").findOne({ _id: new ObjectId(req.params.id) });
-  if (!group) return res.status(404).send({ message: "Group not found" });
-  if (group.userEmail !== req.jwtEmail) return res.status(403).send({ message: "Forbidden" });
-  res.send(await db.collection("groups").deleteOne({ _id: group._id }));
-});
-app.post("/groups/:id/join", verifyToken, async (req, res) => {
-  try {
-    const db = await getDb();
-    const group = await db.collection("groups").findOne({ _id: new ObjectId(req.params.id) });
-    if (!group) return res.status(404).send({ message: "Group not found" });
-    const email = req.jwtEmail;
-    if (group.userEmail === email) return res.status(400).send({ message: "You are the creator of this group" });
-    if (group.members?.includes(email)) return res.status(400).send({ message: "You have already joined this group" });
-    res.send({ success: true, message: "Joined successfully", result: await db.collection("groups").updateOne({ _id: group._id }, { $addToSet: { members: email } }) });
-  } catch (err) {
-    res.status(500).send({ message: "Failed to join", error: err.message });
-  }
-});
-app.get("/joined-groups/:email", verifyToken, async (req, res) => {
-  if (req.jwtEmail !== req.params.email) return res.status(403).send({ message: "Forbidden" });
-  const db = await getDb();
-  res.send(await db.collection("groups").find({ members: req.params.email }).sort({ createdAt: -1 }).toArray());
 });
 
 // ---------- 404 / boot ----------

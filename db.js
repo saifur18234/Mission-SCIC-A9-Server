@@ -4,7 +4,7 @@ import { MongoClient, ObjectId } from "mongodb";
 // One shared MongoClient for the whole process (and, on serverless, across
 // warm invocations via globalThis). Never create a client per request and
 // never close it per request — that lifecycle caused MongoTopologyClosedError.
-export const DB_NAME = process.env.MONGODB_DB || "studycircling";
+export const DB_NAME = process.env.MONGODB_DB || "pizzahub";
 
 const cache = (globalThis.__pizzaMongo ??= {
   client: null,
