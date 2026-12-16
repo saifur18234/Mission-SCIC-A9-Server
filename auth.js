@@ -1,6 +1,7 @@
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { jwt } from "better-auth/plugins";
+import { createAuthMiddleware, APIError } from "better-auth/api";
 import { getClient, getDb, DB_NAME } from "./db.js";
 
 const clientOrigins = [
@@ -30,7 +31,24 @@ export const auth = betterAuth({
   baseURL: process.env.BETTER_AUTH_URL,
   secret: process.env.BETTER_AUTH_SECRET,
   trustedOrigins: clientOrigins,
-  emailAndPassword: { enabled: true },
+  emailAndPassword: { enabled: true, minPasswordLength: 8, maxPasswordLength: 128 },
+  // Server-side password complexity for email registration only.
+  // Google OAuth accounts never pass through /sign-up/email, so they are unaffected.
+  hooks: {
+    before: createAuthMiddleware(async (ctx) => {
+      if (ctx.path !== "/sign-up/email") return;
+      const password = ctx.body?.password;
+      if (typeof password !== "string") return; // length/type errors handled by Better Auth
+      const hasUpper = /[A-Z]/.test(password);
+      const hasLower = /[a-z]/.test(password);
+      if (!hasUpper || !hasLower) {
+        throw new APIError("BAD_REQUEST", {
+          message: "Password must be at least 8 characters and include at least one uppercase and one lowercase letter.",
+          code: "PASSWORD_COMPLEXITY",
+        });
+      }
+    }),
+  },
   // Google was previously only present as env vars. Wire it up for real.
   ...(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
     ? {

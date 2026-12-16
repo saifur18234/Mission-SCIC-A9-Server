@@ -354,14 +354,61 @@ app.delete("/api/products/:id", requireAuth, async (req, res) => {
 });
 
 // ---------- Orders ----------
-app.post("/api/orders", requireAuth, async (req, res) => {
+// Active statuses for duplicate prevention: an order blocks a new one for the
+// same customer+item+deliveryDate only while pending/accepted.
+const ACTIVE_ORDER_STATUSES = ["pending", "accepted"];
+
+// Today's calendar date in Asia/Dhaka, as YYYY-MM-DD (lexicographically comparable).
+function dhakaToday() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Dhaka",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+function normalizeDeliveryDate(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+  const [y, m, d] = trimmed.split("-").map(Number);
+  const parsed = new Date(Date.UTC(y, m - 1, d));
+  // Reject impossible calendar dates (e.g. 2026-02-30 rolls over to March).
+  if (parsed.getUTCFullYear() !== y || parsed.getUTCMonth() !== m - 1 || parsed.getUTCDate() !== d) return null;
+  return trimmed;
+}
+
+// Customers and vendors may order other vendors' items; admins may never create
+// customer orders. Own-item ordering is rejected below using DB ownership.
+app.post("/api/orders", requireAuth, requireRole("user", "vendor"), async (req, res) => {
   try {
     const quantity = parseInt(req.body?.quantity, 10);
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) return fail(res, 400, "Quantity must be between 1 and 50.");
     if (!ObjectId.isValid(req.body?.productId)) return fail(res, 404, "Product not found.");
+
+    const deliveryDate = normalizeDeliveryDate(req.body?.deliveryDate);
+    if (!deliveryDate) return fail(res, 400, "Invalid delivery date. Please choose a valid delivery date (YYYY-MM-DD).");
+    if (deliveryDate < dhakaToday()) return fail(res, 400, "Delivery date cannot be in the past. Please choose today or a future date.");
+    const deliveryAddress = typeof req.body?.deliveryAddress === "string" ? req.body.deliveryAddress.trim() : "";
+    if (deliveryAddress.length < 5 || deliveryAddress.length > 300) return fail(res, 400, "Delivery address is required (at least 5 characters).");
+    const message = req.body?.message === undefined ? "" : String(req.body.message).trim();
+    if (message.length > 500) return fail(res, 400, "Additional message must be 500 characters or fewer.");
+
     const db = await getDb();
     const product = await db.collection("products").findOne({ _id: new ObjectId(req.body.productId) });
     if (!product || product.status !== "approved") return fail(res, 404, "This product is not available to order.");
+    // Identity/ownership come from the session + product document — never from the request body.
+    if (product.vendorId === req.user.id) return fail(res, 403, "You cannot order your own menu item.");
+
+    const duplicate = await db.collection("orders").findOne({
+      customerId: req.user.id,
+      productId: String(product._id),
+      deliveryDate,
+      status: { $in: ACTIVE_ORDER_STATUSES },
+    });
+    if (duplicate) return fail(res, 409, "You already have an active order for this item on the selected delivery date.");
+
     const now = new Date();
     const order = {
       customerId: req.user.id,
@@ -375,14 +422,23 @@ app.post("/api/orders", requireAuth, async (req, res) => {
       price: money(product.price),
       quantity,
       totalAmount: money(product.price * quantity),
+      deliveryDate,
+      deliveryAddress,
+      message,
       status: "pending",
       paymentStatus: "demo_not_charged",
       paymentLabel: "Demo Payment — no real payment processed",
       createdAt: now,
       updatedAt: now,
     };
-    const result = await db.collection("orders").insertOne(order);
-    ok(res, { order: { ...order, _id: result.insertedId } }, 201);
+    try {
+      const result = await db.collection("orders").insertOne(order);
+      ok(res, { order: { ...order, _id: result.insertedId } }, 201);
+    } catch (err) {
+      // Unique partial index raced us — same active order was just created.
+      if (err.code === 11000) return fail(res, 409, "You already have an active order for this item on the selected delivery date.");
+      throw err;
+    }
   } catch {
     fail(res, 500, "Could not place the order.");
   }
@@ -409,9 +465,10 @@ app.patch("/api/orders/:id/cancel", requireAuth, async (req, res) => {
   }
 });
 
-app.get("/api/vendor/orders", requireAuth, requireRole("vendor", "admin"), async (req, res) => {
+// Vendor=incoming orders only (admins use GET /api/admin/orders instead).
+app.get("/api/vendor/orders", requireAuth, requireRole("vendor"), async (req, res) => {
   const db = await getDb();
-  const filter = req.user.role === "admin" ? {} : { vendorId: req.user.id };
+  const filter = { vendorId: req.user.id };
   if (req.query.status) filter.status = req.query.status;
   const orders = await db.collection("orders").find(filter).sort({ createdAt: -1 }).toArray();
   ok(res, { orders });
@@ -424,7 +481,7 @@ const ORDER_TRANSITIONS = {
   cancelled: [],
 };
 
-app.patch("/api/vendor/orders/:id/status", requireAuth, requireRole("vendor", "admin"), async (req, res) => {
+app.patch("/api/vendor/orders/:id/status", requireAuth, requireRole("vendor"), async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) return fail(res, 404, "Order not found.");
     const nextStatus = String(req.body?.status || "");
@@ -432,7 +489,7 @@ app.patch("/api/vendor/orders/:id/status", requireAuth, requireRole("vendor", "a
     const db = await getDb();
     const order = await db.collection("orders").findOne({ _id: new ObjectId(req.params.id) });
     if (!order) return fail(res, 404, "Order not found.");
-    if (order.vendorId !== req.user.id && req.user.role !== "admin") return fail(res, 403, "This order does not belong to your products.");
+    if (order.vendorId !== req.user.id) return fail(res, 403, "This order does not belong to your products.");
     if (!(ORDER_TRANSITIONS[order.status] || []).includes(nextStatus)) {
       return fail(res, 400, `An order in "${order.status}" cannot move to "${nextStatus}".`);
     }

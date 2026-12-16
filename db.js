@@ -53,6 +53,20 @@ export async function ensureIndexes() {
         db.collection("orders").createIndex({ customerId: 1, createdAt: -1 }),
         db.collection("orders").createIndex({ vendorId: 1, createdAt: -1 }),
         db.collection("orders").createIndex({ status: 1, createdAt: -1 }),
+        // Duplicate guard: one ACTIVE (pending/accepted) order per customer+item+deliveryDate.
+        // Partial: historical orders without deliveryDate are excluded, and cancelled/completed
+        // orders free the slot for a new order.
+        db.collection("orders").createIndex(
+          { customerId: 1, productId: 1, deliveryDate: 1 },
+          {
+            unique: true,
+            name: "uniq_active_order_customer_product_date",
+            partialFilterExpression: {
+              status: { $in: ["pending", "accepted"] },
+              deliveryDate: { $type: "string" },
+            },
+          }
+        ),
         db
           .collection("payments")
           .createIndex({ stripeSessionId: 1 }, { unique: true }),
